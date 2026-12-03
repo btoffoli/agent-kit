@@ -1,0 +1,16 @@
+# Lista permitida: ~/.claude também guarda login, histórico e cache, que NÃO devem ser versionados.
+*
+!.gitignore
+!CLAUDE.md
+!settings.json
+!keybindings.json
+!statusline*
+!commands/
+!commands/**
+!hooks/
+!hooks/**
+!output-styles/
+!output-styles/**
+# symlinks para dist/ (gerados pelo build)
+!skills
+!agents

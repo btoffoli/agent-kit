@@ -1,0 +1,9 @@
+[submodule "vendor/mattpocock-skills"]
+	path = vendor/mattpocock-skills
+	url = https://github.com/mattpocock/skills.git
+[submodule "vendor/agent-plugins"]
+	path = vendor/agent-plugins
+	url = https://github.com/astral-sh/agent-plugins.git
+[submodule "vendor/openspec"]
+	path = vendor/openspec
+	url = https://github.com/Fission-AI/OpenSpec.git

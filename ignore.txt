@@ -1,0 +1,7 @@
+# Padrões (glob do bash) para NÃO expor, relativos a "<fonte>/<caminho>".
+# Skills: casa com a pasta da skill. Agents: casa com o arquivo .md.
+# Exemplos:
+# agent-plugins/plugins/foo/skills/bar
+# mattpocock-skills/*/deprecated*
+# OpenSpec: skills de manutenção do próprio repositório (não são para uso)
+openspec/.agents/*

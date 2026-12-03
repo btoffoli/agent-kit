@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+# agentkit — versiona skills/agents próprios + fontes externas (git submodules)
+# e expõe tudo em ~/.agents para Claude Code e OpenCode.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DIST="$ROOT/dist"
+VENDOR="$ROOT/vendor"
+IGNORE_FILE="$ROOT/ignore.txt"
+
+CFG_CLAUDE="$ROOT/claude"      # vira ~/.claude
+CFG_OC="$ROOT/opencode"        # vira ~/.config/opencode (ou $OPENCODE_HOME)
+OC="${OPENCODE_HOME:-$HOME/.config/opencode}"
+
+die()  { echo "erro: $*" >&2; exit 1; }
+info() { echo "› $*"; }
+warn() { echo "! $*" >&2; }
+
+usage() {
+  cat <<EOF
+Uso: agentkit <comando>
+
+  add <url> [nome]     adiciona repositório externo como submodule em vendor/<nome>
+  remove <nome>        remove a fonte externa
+  update [nome]        atualiza submodules para o último commit remoto e refaz o build
+  import [pasta] [auto|claude|opencode|both]
+                       copia agents/skills existentes para o projeto (sem pasta: procura em
+                       ~/.opencode (ou ~/.config/opencode) e ~/.claude). Agents incompatíveis com o Claude
+                       recebem "targets: opencode"; os demais ganham "name:" se faltar
+  init                 após clonar este projeto: baixa os submodules e faz o build
+  build                regenera dist/skills e dist/agents (symlinks)
+  link [--adopt] [--force]
+                       ~/.agents/{skills,agents} -> dist/
+                       ~/.claude -> claude/   e   ~/.config/opencode -> opencode/ (deste projeto)
+                       --adopt: pasta real existente tem o conteúdo MOVIDO para o projeto (mantém
+                                login/histórico; o git só versiona o que está na lista permitida)
+                       --force: move a pasta existente inteira para *.bak-<data>
+  unlink               remove os symlinks criados pelo link (o conteúdo continua no projeto)
+  list                 lista skills e agents com a origem de cada um
+EOF
+}
+
+# ---------- build ----------
+declare -A SEEN_SKILL SEEN_AGENT
+
+ignored() { # $1 = "fonte/caminho/relativo"
+  # nunca expor skills/agents que sejam fixtures de teste ou dependências
+  case "/$1/" in */test/*|*/tests/*|*/__tests__/*|*/fixtures/*|*/node_modules/*) return 0 ;; esac
+  [[ -f "$IGNORE_FILE" ]] || return 1
+  local pat
+  while IFS= read -r pat; do
+    pat="${pat%%#*}"; pat="${pat// /}"
+    [[ -z "$pat" ]] && continue
+    # shellcheck disable=SC2254
+    case "$1" in $pat) return 0 ;; esac
+  done < "$IGNORE_FILE"
+  return 1
+}
+
+link_unique() { # tipo(skills|agents) nome alvo fonte
+  local kind="$1" name="$2" target="$3" src="$4" final="$2"
+  local -n seen=SEEN_SKILL
+  [[ "$kind" == agents ]] && local -n seen=SEEN_AGENT
+  if [[ -n "${seen[$name]:-}" ]]; then
+    final="${src}--${name}"
+    if [[ -n "${seen[$final]:-}" ]]; then
+      warn "duplicata ignorada em $kind: '$name' de '$src' (use ignore.txt para escolher qual manter)"
+      return 0
+    fi
+    warn "colisão em $kind: '$name' já vem de '${seen[$name]}'; $src vira '$final'"
+  fi
+  seen[$final]="$src"
+  ln -s "$target" "$DIST/$kind/$final"
+  if [[ "$kind" == agents ]]; then
+    local tg; tg="$(agent_targets "$target")"
+    if [[ "$tg" == *claude* ]];   then ln -s "$target" "$DIST/claude/agents/$final"; fi
+    if [[ "$tg" == *opencode* ]]; then ln -s "$target" "$DIST/opencode/agents/$final"; fi
+  fi
+}
+
+# destinos de um agent: linha "targets: opencode" / "targets: claude" no frontmatter (padrão: ambos)
+agent_targets() {
+  local t; t="$(sed -n '2,/^---$/p' "$1" | grep -m1 '^targets:' || true)"
+  if [[ -z "$t" ]]; then echo "claude opencode"; else echo "$t"; fi
+}
+
+scan_source() { # nome dir
+  local src="$1" dir="$2" f rel
+  # skills: qualquer pasta que contenha SKILL.md
+  while IFS= read -r f; do
+    rel="$src/${f#"$dir"/}"
+    ignored "$(dirname "$rel")" && continue
+    link_unique skills "$(basename "$(dirname "$f")")" "$(dirname "$f")" "$src"
+  done < <(find "$dir" \( -name .git -o -name node_modules \) -prune -o -type f -name SKILL.md -print | sort)
+  # agents: arquivos .md dentro de uma pasta chamada "agents"
+  while IFS= read -r f; do
+    rel="$src/${f#"$dir"/}"
+    ignored "$rel" && continue
+    [[ "$(basename "$f")" =~ ^(README|CHANGELOG|LICENSE)\.md$ ]] && continue
+    # só é agent se tiver frontmatter YAML com "description:"
+    [[ "$(head -n1 "$f")" == "---" ]] || continue
+    sed -n '2,/^---$/p' "$f" | grep -q '^description:' || continue
+    link_unique agents "$(basename "$f")" "$f" "$src"
+  done < <(find "$dir" \( -name .git -o -name node_modules \) -prune -o -type f -path '*/agents/*.md' -print | sort)
+}
+
+rellink() { # caminho alvo-relativo
+  if [[ -L "$1" ]]; then return 0; fi
+  if [[ -e "$1" ]]; then warn "$1 existe e não é symlink"; return 0; fi
+  ln -s "$2" "$1"
+}
+
+ensure_cfg_links() {
+  mkdir -p "$CFG_CLAUDE" "$CFG_OC"
+  rellink "$CFG_CLAUDE/skills" "../dist/skills"
+  rellink "$CFG_CLAUDE/agents" "../dist/claude/agents"
+  rellink "$CFG_OC/skills"     "../dist/skills"
+  rellink "$CFG_OC/agents"     "../dist/opencode/agents"
+}
+
+cmd_build() {
+  # remove só symlinks: arquivos reais gravados por outras ferramentas em dist/ são preservados (com aviso)
+  mkdir -p "$DIST"; find "$DIST" -type l -delete
+  mkdir -p "$DIST/skills" "$DIST/agents" "$DIST/claude/agents" "$DIST/opencode/agents"
+  local real
+  while IFS= read -r real; do
+    warn "arquivo real em dist/ (uma ferramenta gravou aqui?): ${real#"$ROOT"/} — mova para skills/ ou agents/"
+  done < <(find "$DIST/skills" "$DIST/agents" "$DIST/claude/agents" "$DIST/opencode/agents" -mindepth 1 -maxdepth 1 ! -type l)
+  ensure_cfg_links
+  SEEN_SKILL=(); SEEN_AGENT=()
+  # próprios primeiro (têm prioridade nas colisões)
+  scan_source own "$ROOT/skills"
+  scan_source own "$ROOT/agents"
+  local d
+  for d in "$VENDOR"/*/; do
+    [[ -d "$d" ]] || continue
+    scan_source "$(basename "$d")" "${d%/}"
+  done
+  info "build ok: $(find "$DIST/skills" -mindepth 1 | wc -l) skills, $(find "$DIST/agents" -mindepth 1 | wc -l) agents (claude: $(find "$DIST/claude/agents" -type l | wc -l), opencode: $(find "$DIST/opencode/agents" -type l | wc -l))"
+}
+
+# ---------- fontes externas ----------
+cmd_add() {
+  local url="${1:-}" name="${2:-}"
+  [[ -n "$url" ]] || die "uso: agentkit add <url> [nome]"
+  [[ -n "$name" ]] || { name="$(basename "$url")"; name="${name%.git}"; }
+  git -C "$ROOT" submodule add "$url" "vendor/$name"
+  cmd_build
+  info "commit sugerido: git add -A && git commit -m 'feat: add $name'"
+}
+
+cmd_remove() {
+  local name="${1:-}"; [[ -n "$name" ]] || die "uso: agentkit remove <nome>"
+  git -C "$ROOT" submodule deinit -f "vendor/$name"
+  git -C "$ROOT" rm -f "vendor/$name"
+  rm -rf "$ROOT/.git/modules/vendor/$name"
+  cmd_build
+}
+
+cmd_update() {
+  if [[ -n "${1:-}" ]]; then
+    git -C "$ROOT" submodule update --init --remote "vendor/$1"
+  else
+    git -C "$ROOT" submodule update --init --remote
+  fi
+  cmd_build
+  git -C "$ROOT" status --short vendor || true
+  info "para travar as novas versões: git add vendor && git commit -m 'chore: bump vendor'"
+}
+
+cmd_init() {
+  git -C "$ROOT" submodule update --init --recursive
+  cmd_build
+}
+
+# ---------- import ----------
+insert_fm() { # arquivo linha  (insere logo após o "---" inicial)
+  local f="$1" line="$2" tmp; tmp="$(mktemp)"
+  { head -n1 "$f"; echo "$line"; tail -n +2 "$f"; } > "$tmp"; mv "$tmp" "$f"
+}
+
+import_dir() { # pasta alvo(auto|claude|opencode|both)
+  local dir="$1" target="$2" f d name fm tg reasons real
+  dir="$(cd "$dir" && pwd -P)"
+  [[ "$dir" == "$ROOT"/* ]] && { info "pulando $dir (já é deste projeto)"; return; }
+  info "importando de $dir"
+  for f in "$dir"/*/SKILL.md; do
+    [[ -f "$f" ]] || continue
+    d="$(dirname "$f")"; name="$(basename "$d")"
+    real="$(cd "$d" && pwd -P)"
+    [[ "$real" == "$ROOT"/* ]] && continue
+    if [[ -e "$ROOT/skills/$name" ]]; then warn "skill '$name' já existe, ignorada"; continue; fi
+    cp -RL "$d" "$ROOT/skills/$name"; echo "  skill  $name"
+  done
+  for f in "$dir"/*.md; do
+    [[ -f "$f" ]] || continue
+    [[ "$(head -n1 "$f")" == "---" ]] || continue
+    fm="$(sed -n '2,/^---$/p' "$f")"
+    grep -q '^description:' <<<"$fm" || continue
+    real="$(cd "$(dirname "$f")" && pwd -P)/$(basename "$f")"
+    [[ "$real" == "$ROOT"/* ]] && continue
+    name="$(basename "$f")"
+    if [[ -e "$ROOT/agents/$name" ]]; then warn "agent '$name' já existe, ignorado"; continue; fi
+    cp -L "$f" "$ROOT/agents/$name"
+    tg="$target"; reasons=""
+    if [[ "$tg" == auto ]]; then
+      grep -Eq '^model:.*/' <<<"$fm"       && reasons+=" model-com-provider"
+      grep -Eq '^tools:[[:space:]]*$' <<<"$fm" && reasons+=" tools-em-mapa"
+      grep -Eq '^permission:' <<<"$fm"     && reasons+=" permission"
+      if [[ -n "$reasons" ]]; then
+        tg=opencode
+      elif grep -Eq '^tools:[[:space:]]*[A-Za-z]' <<<"$fm"; then
+        tg=claude; reasons=" tools-em-lista"
+      else
+        tg=both
+      fi
+    fi
+    case "$tg" in
+      opencode) insert_fm "$ROOT/agents/$name" "targets: opencode" ;;
+      claude)   insert_fm "$ROOT/agents/$name" "targets: claude" ;;
+    esac
+    if [[ "$tg" != opencode ]] && ! grep -q '^name:' <<<"$fm"; then
+      insert_fm "$ROOT/agents/$name" "name: ${name%.md}"
+    fi
+    echo "  agent  $name  -> $tg${reasons:+ (formato específico:$reasons)}"
+  done
+}
+
+cmd_import() {
+  local dir="${1:-}" target="${2:-auto}"
+  case "$target" in auto|claude|opencode|both) ;; *) die "alvo inválido: $target" ;; esac
+  if [[ -n "$dir" ]]; then
+    [[ -d "$dir" ]] || die "pasta não encontrada: $dir"
+    import_dir "$dir" "$target"
+  else
+    local c
+    for c in "$OC/agent" "$OC/agents" "$OC/skill" "$OC/skills" \
+             "$HOME/.opencode/agent" "$HOME/.opencode/agents" "$HOME/.opencode/skill" "$HOME/.opencode/skills" \
+             "$HOME/.claude/agents" "$HOME/.claude/skills" "$HOME/.agents/skills" "$HOME/.agents/agents"; do
+      [[ -d "$c" ]] && import_dir "$c" "$target"
+    done
+  fi
+  cmd_build
+  info "revise com: git status; depois: git add -A && git commit -m 'chore: importa existentes'"
+}
+
+# ---------- link ----------
+backup_or_die() {
+  local p="$1"
+  if [[ "$FORCE" == 1 ]]; then
+    mv "$p" "$p.bak-$(date +%Y%m%d%H%M%S)"; info "backup: $p.bak-*"
+  else
+    die "$p já existe e não é symlink. Use --force (faz backup) ou mova manualmente."
+  fi
+}
+
+mklink() { # destino origem
+  local dest="$1" origin="$2"
+  mkdir -p "$(dirname "$dest")"
+  if [[ -L "$dest" ]]; then
+    [[ "$(readlink "$dest")" == "$origin" ]] && { info "ok: $dest"; return; }
+    rm "$dest"
+  elif [[ -e "$dest" ]]; then
+    backup_or_die "$dest"
+  fi
+  ln -s "$origin" "$dest"; info "$dest -> $origin"
+}
+
+adopt_dir() { # destino(pasta real) projeto
+  local dest="$1" proj="$2" bak e name
+  bak="$dest.bak-$(date +%Y%m%d%H%M%S)"
+  mkdir -p "$proj"
+  shopt -s dotglob nullglob
+  for e in "$dest"/*; do
+    name="$(basename "$e")"
+    if [[ -e "$proj/$name" || -L "$proj/$name" ]]; then
+      mkdir -p "$bak"; mv "$e" "$bak/"; info "conflito com '$name' do projeto: original guardado em $bak/"
+    else
+      mv "$e" "$proj/"
+    fi
+  done
+  shopt -u dotglob nullglob
+  rmdir "$dest"
+  info "conteúdo de $dest movido para ${proj#"$ROOT"/}/"
+}
+
+link_config() { # destino origem
+  local dest="$1" origin="$2"
+  if [[ -d "$dest" && ! -L "$dest" ]]; then
+    if   [[ "$ADOPT" == 1 ]]; then adopt_dir "$dest" "$origin"
+    elif [[ "$FORCE" == 1 ]]; then backup_or_die "$dest"
+    else die "$dest já existe como pasta real. Use --adopt (recomendado: move o conteúdo, inclusive login e histórico, para o projeto) ou --force (backup da pasta inteira). Feche Claude Code/OpenCode antes."
+    fi
+  fi
+  mklink "$dest" "$origin"
+}
+
+cmd_link() {
+  FORCE=0; ADOPT=0
+  for a in "$@"; do case "$a" in --force) FORCE=1 ;; --adopt) ADOPT=1 ;; --all) ;; *) die "opção desconhecida: $a" ;; esac; done
+  [[ -d "$DIST" ]] || cmd_build
+  ensure_cfg_links
+  mklink "$HOME/.agents/skills" "$DIST/skills"
+  mklink "$HOME/.agents/agents" "$DIST/agents"
+  link_config "$HOME/.claude" "$CFG_CLAUDE"
+  link_config "$OC"           "$CFG_OC"
+}
+
+cmd_unlink() {
+  local p
+  for p in "$HOME/.agents/skills" "$HOME/.agents/agents" "$HOME/.claude" "$OC"; do
+    if [[ -L "$p" ]]; then rm "$p"; info "removido $p"; fi
+  done
+  return 0
+}
+
+cmd_list() {
+  [[ -d "$DIST" ]] || cmd_build
+  local kind l
+  for kind in skills agents; do
+    echo "== $kind =="
+    for l in "$DIST/$kind"/*; do
+      [[ -e "$l" ]] || continue
+      local t; t="$(readlink "$l")"; t="${t#"$ROOT"/}"
+      printf '  %-40s %s\n' "$(basename "$l")" "$t"
+    done
+  done
+}
+
+case "${1:-}" in
+  import) shift; cmd_import "$@" ;;
+  add) shift; cmd_add "$@" ;;
+  remove) shift; cmd_remove "$@" ;;
+  update) shift; cmd_update "$@" ;;
+  init) cmd_init ;;
+  build) cmd_build ;;
+  link) shift; cmd_link "$@" ;;
+  unlink) shift; cmd_unlink "$@" ;;
+  list) cmd_list ;;
+  *) usage; exit 1 ;;
+esac

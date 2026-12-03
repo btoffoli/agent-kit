@@ -1,0 +1,23 @@
+# Lista permitida: o resto (node_modules, package.json gerado, caches) fica de fora.
+*
+!.gitignore
+!opencode.json
+!opencode.jsonc
+!AGENTS.md
+!command/
+!command/**
+!commands/
+!commands/**
+!plugin/
+!plugin/**
+!plugins/
+!plugins/**
+!tool/
+!tool/**
+!tools/
+!tools/**
+!themes/
+!themes/**
+# symlinks para dist/ (gerados pelo build)
+!skills
+!agents
