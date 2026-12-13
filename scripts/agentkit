@@ -86,6 +86,7 @@ agent_targets() {
 
 scan_source() { # nome dir
   local src="$1" dir="$2" f rel
+  [[ -d "$dir" ]] || return 0   # ex.: skills/ ainda não existe (git não versiona pasta vazia)
   # skills: qualquer pasta que contenha SKILL.md
   while IFS= read -r f; do
     rel="$src/${f#"$dir"/}"
@@ -184,6 +185,7 @@ import_dir() { # pasta alvo(auto|claude|opencode|both)
   dir="$(cd "$dir" && pwd -P)"
   [[ "$dir" == "$ROOT"/* ]] && { info "pulando $dir (já é deste projeto)"; return; }
   info "importando de $dir"
+  mkdir -p "$ROOT/skills" "$ROOT/agents"
   for f in "$dir"/*/SKILL.md; do
     [[ -f "$f" ]] || continue
     d="$(dirname "$f")"; name="$(basename "$d")"
