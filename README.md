@@ -9,7 +9,7 @@ agent-kit/
 ├── agents/<nome>.md           # seus agents/subagents (formato OpenCode)
 ├── commands/<nome>.md         # seus commands (formato OpenCode)
 ├── vendor/<fonte>/            # repositórios externos (git submodules)
-├── claude/                    # vira ~/.claude        (settings.json, CLAUDE.md, commands/, hooks/...)
+├── claude/                    # vira ~/.claude        (CLAUDE.md, commands/, hooks/...)
 ├── opencode/                  # vira ~/.config/opencode (opencode.json, AGENTS.md, command/, plugin/...)
 ├── ignore.txt                 # o que NÃO expor das fontes externas
 ├── scripts/agentkit           # CLI
@@ -29,7 +29,7 @@ Depois do `link`:
                                                  opencode/commands -> ../dist/opencode/commands
 ```
 
-`claude/` e `opencode/` têm um `.gitignore` de **lista permitida**: só configuração (settings, CLAUDE.md, commands, hooks, opencode.json, plugins...) entra no git. Login, histórico, projetos, cache e `node_modules` ficam na pasta, mas ignorados.
+`claude/` e `opencode/` têm um `.gitignore` de **lista permitida**: só configuração (CLAUDE.md, commands, hooks, opencode.json, plugins...) entra no git. O `settings.json` do Claude fica de fora, porque costuma ter configuração específica da máquina ou da empresa. Login, histórico, projetos, cache e `node_modules` ficam na pasta, mas ignorados.
 
 ## Primeiro uso (máquina atual)
 
@@ -40,7 +40,7 @@ git clone <seu-repo> ~/agent-kit && cd ~/agent-kit
 git add -A && git commit -m "chore: importa existentes"
 # feche Claude Code e OpenCode, depois:
 ./scripts/agentkit link --adopt                # move ~/.claude e ~/.config/opencode para o projeto e cria os symlinks
-git status                                     # revise settings.json, opencode.json, commands/ etc.
+git status                                     # revise opencode.json, commands/ etc.
 git add -A && git commit -m "chore: config do claude e opencode"
 ```
 
@@ -170,7 +170,7 @@ agentkit update openspec                                           # pega novas 
 
 ## Segredos
 
-Nada além da lista permitida é versionado, mas **revise `git status` antes de cada commit**: `settings.json`, `opencode.json` e `commands/` podem conter tokens ou caminhos pessoais. Se o repositório for público, mantenha chaves em variáveis de ambiente.
+Nada além da lista permitida é versionado, mas **revise `git status` antes de cada commit**: `opencode.json` e `commands/` podem conter tokens ou caminhos pessoais. Se o repositório for público, mantenha chaves em variáveis de ambiente.
 
 ## Observações
 

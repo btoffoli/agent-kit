@@ -2,7 +2,7 @@
 *
 !.gitignore
 !CLAUDE.md
-!settings.json
+# settings.json fica fora: guarda configuração específica da máquina/empresa
 !keybindings.json
 !statusline*
 !commands/
