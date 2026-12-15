@@ -106,7 +106,25 @@ Tradução do frontmatter dos agents:
 - `tools:` em mapa → lista do Claude: leitura/busca sempre; `write`/`edit`/`bash: true` → `Write`/`Edit`/`Bash`; `task: true` → `Agent(<agents permitidos em permission.task>)`.
 - `permission.edit|bash: deny` → `disallowedTools`.
 - Regras por caminho ou comando (`write: {".agent/runs/**": allow}`, `bash: {"git push*": deny}`) não existem no Claude: viram a seção **"Restrições (traduzidas do OpenCode)"** no fim do prompt.
-- Commands: `agent: x` → `context: fork` + `agent: x`; `subtask: true` → `context: fork`; `$1`, `$2` → `$ARGUMENTS[0]`, `$ARGUMENTS[1]`.
+- Commands: `agent: x` → `context: fork` + `agent: x` (exceto `build` e `plan`, agents nativos do OpenCode: o command roda na própria sessão); `subtask: true` → `context: fork`; `$1`, `$2` → `$ARGUMENTS[0]`, `$ARGUMENTS[1]`.
+
+**Command diferente no Claude.** Quando a tradução automática não serve (por exemplo, o command usa um agent que só existe no OpenCode), há duas saídas:
+
+1. Bloco `claude:` no frontmatter do próprio command. O OpenCode ignora esse bloco; no Claude, os campos dele substituem os gerados, e um campo `null` é removido:
+
+   ```markdown
+   ---
+   description: revisa o diff atual
+   agent: review-oc        # agent do OpenCode
+   claude:
+     agent: task-reviewer  # subagente usado no Claude
+     model: sonnet
+   ---
+   ```
+
+   `claude: false` não gera nada para o Claude.
+
+2. Arquivo próprio em `claude/commands/<nome>.md` (vira `~/.claude/commands/`, formato nativo do Claude). Quando ele existe, o build não gera a skill `/nome`, e o Claude usa o seu arquivo.
 
 As skills geradas de agents primary têm `disable-model-invocation: true`: o Claude delega sozinho para o subagente, e a skill só roda quando você digita `/nome`.
 

@@ -71,6 +71,11 @@ claude_skill() { # nome modo(agent-skill|command-skill) arquivo origem
     warn "'$name' (de $from) tem o nome de um comando nativo do Claude Code (/$name): renomeie o arquivo"
   fi
   SEEN_CLAUDE_SKILL[$name]="$from"
+  # versão escrita à mão para o Claude (~/.claude/commands/<nome>.md): não gera a skill
+  if [[ "$mode" == command-skill && -f "$CFG_CLAUDE/commands/$name.md" ]]; then
+    info "command '$name': usando claude/commands/$name.md em vez da skill gerada"
+    return 0
+  fi
   convert "$mode" "$src" "$DIST/claude/skills/$name"
 }
 

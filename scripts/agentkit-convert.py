@@ -19,6 +19,8 @@ import yaml
 MARK = "agentkit"
 BASE_TOOLS = ["Read", "Grep", "Glob", "WebFetch", "WebSearch", "TodoWrite"]
 TOOL_MAP = {"write": ["Write"], "edit": ["Edit"], "bash": ["Bash"]}
+# agents primary nativos do OpenCode: no Claude o command roda na própria sessão
+OPENCODE_PRIMARY = {"build", "plan"}
 
 
 class _Dumper(yaml.SafeDumper):
@@ -190,10 +192,17 @@ def cmd_agent_skill(src, dest_dir):
 def cmd_command_skill(src, dest_dir):
     fm, body = parse(src)
     name = os.path.splitext(os.path.basename(src))[0]
+    override = fm.get("claude")
+    if override is False:
+        print(f"› command '{name}': claude: false, nenhuma skill gerada para o Claude")
+        return
+    if override is not None and not isinstance(override, dict):
+        raise SystemExit(f"{src}: 'claude:' precisa ser um mapa de campos ou false")
     out = {"name": name, "description": fm.get("description") or f"Command /{name}"}
-    if fm.get("agent"):
+    agent = fm.get("agent")
+    if agent and agent not in OPENCODE_PRIMARY:
         out["context"] = "fork"
-        out["agent"] = fm["agent"]
+        out["agent"] = agent
     elif fm.get("subtask"):
         out["context"] = "fork"
     model = model_of(fm.get("model"))
@@ -201,6 +210,13 @@ def cmd_command_skill(src, dest_dir):
         out["model"] = model
     if "$" in body:
         out["argument-hint"] = fm.get("argument-hint") or "[args]"
+    # bloco "claude:" do command: sobrescreve os campos gerados (valor null remove o campo)
+    for key, value in (override or {}).items():
+        if value is None:
+            out.pop(key, None)
+        else:
+            out[key] = value
+    out["name"] = name
     out["generated-by"] = MARK
     # OpenCode: $1..$n (base 1) ; Claude: $ARGUMENTS[0..n-1]
     body = re.sub(r"\$(\d+)", lambda m: f"$ARGUMENTS[{int(m.group(1)) - 1}]" if int(m.group(1)) > 0 else m.group(0), body)
