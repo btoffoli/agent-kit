@@ -6,13 +6,15 @@ Repositório único que versiona **skills**, **agents/subagents**, fontes extern
 ```
 agent-kit/
 ├── skills/<nome>/SKILL.md     # suas skills
-├── agents/<nome>.md           # seus agents/subagents
+├── agents/<nome>.md           # seus agents/subagents (formato OpenCode)
+├── commands/<nome>.md         # seus commands (formato OpenCode)
 ├── vendor/<fonte>/            # repositórios externos (git submodules)
 ├── claude/                    # vira ~/.claude        (settings.json, CLAUDE.md, commands/, hooks/...)
 ├── opencode/                  # vira ~/.config/opencode (opencode.json, AGENTS.md, command/, plugin/...)
 ├── ignore.txt                 # o que NÃO expor das fontes externas
 ├── scripts/agentkit           # CLI
-└── dist/                      # gerado (gitignored): symlinks de skills e agents
+├── scripts/agentkit-convert.py  # tradutor OpenCode -> Claude (usado pelo build)
+└── dist/                      # gerado (gitignored): symlinks + arquivos traduzidos para o Claude
 ```
 
 Depois do `link`:
@@ -21,7 +23,10 @@ Depois do `link`:
 ~/.agents/{skills,agents}      -> agent-kit/dist/...
 ~/.claude                      -> agent-kit/claude
 ~/.config/opencode             -> agent-kit/opencode     (ou $OPENCODE_HOME)
-  e dentro delas:  skills/ -> ../dist/skills,  agents/ -> ../dist/{claude,opencode}/agents
+  e dentro delas:
+    claude/skills   -> ../dist/claude/skills     claude/agents   -> ../dist/claude/agents
+    opencode/skills -> ../dist/skills            opencode/agents -> ../dist/opencode/agents
+                                                 opencode/commands -> ../dist/opencode/commands
 ```
 
 `claude/` e `opencode/` têm um `.gitignore` de **lista permitida**: só configuração (settings, CLAUDE.md, commands, hooks, opencode.json, plugins...) entra no git. Login, histórico, projetos, cache e `node_modules` ficam na pasta, mas ignorados.
@@ -74,31 +79,50 @@ O `build` varre cada fonte e cria symlinks em `dist/`:
 - **Colisões**: suas skills/agents ganham; entre fontes, a segunda vira `<fonte>--<nome>` e um aviso é exibido.
 - **Filtrar**: coloque padrões em `ignore.txt`, p. ex. `mattpocock-skills/skills/in-progress/*` para esconder as skills em desenvolvimento.
 
-Como `dist/` só tem symlinks, editar uma skill própria vale na hora; após `add`/`update` o `build` roda sozinho. Se criar/remover skills próprias, rode `agentkit build`.
+Editar uma skill própria vale na hora (symlink). Agents e commands do Claude são **cópias traduzidas**: depois de editar `agents/` ou `commands/`, rode `agentkit build`. Após `add`/`update` o `build` roda sozinho.
 
-## Agents: Claude × OpenCode
+## Agents e commands: Claude × OpenCode
 
-Os formatos são parecidos, mas não iguais (`model`, `tools`, `name`). Por isso o `build` gera três listas:
+A fonte é única e fica no **formato do OpenCode** (`agents/*.md`, `commands/*.md`). O OpenCode recebe symlinks dos originais. O Claude Code recebe **cópias traduzidas**, geradas pelo `build` (`scripts/agentkit-convert.py`, que precisa de `python3` + PyYAML ou do `uv`):
 
 ```
-dist/agents            # todos (é o que ~/.agents/agents expõe)
-dist/claude/agents     # claude/agents aponta para cá
-dist/opencode/agents   # opencode/agents aponta para cá
+dist/agents              # todos os agents (é o que ~/.agents/agents expõe)
+dist/opencode/agents     # symlinks dos originais
+dist/opencode/commands   # symlinks dos originais
+dist/claude/agents       # subagentes traduzidos (gerados)
+dist/claude/skills       # symlinks das skills + skills geradas de agents primary e commands
 ```
 
-Cada agent escolhe seu destino com `targets:` no frontmatter (ignorado pelas duas ferramentas). Sem a linha, vai para os dois.
+| OpenCode | Claude Code |
+|---|---|
+| agent `mode: subagent` | subagente nativo |
+| agent `mode: primary` (ou sem `mode`) | subagente nativo **e** skill `/<nome>` |
+| command `commands/x.md` | skill `/x` |
 
-```markdown
----
-name: meu-agent            # exigido pelo Claude Code
-description: ...
-mode: subagent             # OpenCode; o Claude ignora
-targets: opencode          # omita para valer nos dois
-model: anthropic/claude-sonnet-4-5   # específico do OpenCode -> use targets: opencode
----
-```
+Tradução do frontmatter dos agents:
 
-Regra prática: sem `model`/`tools`/`permission` o arquivo serve aos dois. Com qualquer um deles, marque o destino, ou faça dois arquivos (`x.md` com `targets: claude` e `x-oc.md` com `targets: opencode`).
+- `name:` → mantido; sem ele, usa o nome do arquivo.
+- `model: anthropic/claude-sonnet-*` → `sonnet` (o mesmo vale para `opus` e `haiku`); modelo de outro provider é omitido e o agent herda o da sessão.
+- `tools:` em mapa → lista do Claude: leitura/busca sempre; `write`/`edit`/`bash: true` → `Write`/`Edit`/`Bash`; `task: true` → `Agent(<agents permitidos em permission.task>)`.
+- `permission.edit|bash: deny` → `disallowedTools`.
+- Regras por caminho ou comando (`write: {".agent/runs/**": allow}`, `bash: {"git push*": deny}`) não existem no Claude: viram a seção **"Restrições (traduzidas do OpenCode)"** no fim do prompt.
+- Commands: `agent: x` → `context: fork` + `agent: x`; `subtask: true` → `context: fork`; `$1`, `$2` → `$ARGUMENTS[0]`, `$ARGUMENTS[1]`.
+
+As skills geradas de agents primary têm `disable-model-invocation: true`: o Claude delega sozinho para o subagente, e a skill só roda quando você digita `/nome`.
+
+**Como usar no Claude Code**
+
+- `@agent-planner gere o plano para X` → força aquele subagente (o `@` tem autocomplete).
+- "use o agente task-reviewer para revisar o diff" → pedido em texto.
+- `claude --agent controller` → a sessão inteira roda como o agent (equivale ao `mode: primary`).
+- `/controller <goal>` → roda o prompt do agent primary na sessão atual.
+- `/agents` lista e edita os subagentes.
+
+**Limite:** no Claude, um subagente não despacha outros subagentes. Orquestradores como o `controller` precisam rodar na thread principal (`claude --agent controller` ou `/controller`), não via `@agent-controller`.
+
+Nomes iguais aos de comandos nativos do Claude (`loop`, `init`, `review`...) geram aviso no build: renomeie o arquivo.
+
+`targets: claude` ou `targets: opencode` no frontmatter continua disponível para excluir um destino; sem a linha, o agent vai para os dois. Os arquivos gerados têm `generated-by: agentkit` e são recriados a cada `build`: edite sempre a fonte em `agents/` ou `commands/`.
 
 ### Importar o que você já tem
 
@@ -107,7 +131,7 @@ agentkit import                       # procura em ~/.config/opencode, ~/.openco
 agentkit import ~/outra/pasta both    # ou uma pasta específica e o destino
 ```
 
-Cópias novas entram em `skills/` e `agents/` (nada é sobrescrito nem apagado na origem). Agents com `model: provider/x`, `tools:` em mapa ou `permission:` recebem `targets: opencode`; com `tools: A, B` recebem `targets: claude`; os demais ganham `name:` se faltar. Depois: `git diff`, commit, e só então `link --adopt`.
+Cópias novas entram em `skills/`, `agents/` e `commands/` (os commands vêm de `command/`/`commands/` do OpenCode; nada é sobrescrito nem apagado na origem). Agents no formato do OpenCode (`model: provider/x`, `tools:` em mapa, `permission:`) ficam sem `targets:`, porque o build os traduz para o Claude. Com `tools: A, B` (formato Claude) recebem `targets: claude`. Os que forem para o Claude ganham `name:` se faltar. Depois: `git diff`, commit, e só então `link --adopt`.
 
 Os originais continuam no lugar até o `link --adopt`, que guarda as pastas `skills`/`agents` antigas em `*.bak-<data>`. Se o OpenCode usava `agent/` (singular), ela é movida para `opencode/agent/` (ignorada pelo git): apague-a depois de conferir, para não duplicar.
 

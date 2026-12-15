@@ -21,3 +21,4 @@
 # symlinks para dist/ (gerados pelo build)
 !skills
 !agents
+!commands

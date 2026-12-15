@@ -7,6 +7,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST="$ROOT/dist"
 VENDOR="$ROOT/vendor"
 IGNORE_FILE="$ROOT/ignore.txt"
+CONVERT="$ROOT/scripts/agentkit-convert.py"
+# nomes de comandos/skills nativos do Claude Code: skill gerada com o mesmo nome fica escondida
+CLAUDE_BUILTINS=" loop init review simplify schedule help clear compact config agents skills plugin mcp memory model resume status cost doctor login logout permissions hooks security-review "
 
 CFG_CLAUDE="$ROOT/claude"      # vira ~/.claude
 CFG_OC="$ROOT/opencode"        # vira ~/.config/opencode (ou $OPENCODE_HOME)
@@ -24,11 +27,11 @@ Uso: agentkit <comando>
   remove <nome>        remove a fonte externa
   update [nome]        atualiza submodules para o último commit remoto e refaz o build
   import [pasta] [auto|claude|opencode|both]
-                       copia agents/skills existentes para o projeto (sem pasta: procura em
-                       ~/.opencode (ou ~/.config/opencode) e ~/.claude). Agents incompatíveis com o Claude
-                       recebem "targets: opencode"; os demais ganham "name:" se faltar
+                       copia agents/skills (e commands do OpenCode) existentes para o projeto (sem pasta: procura em
+                       ~/.opencode (ou ~/.config/opencode) e ~/.claude). Agents no formato do OpenCode
+                       são traduzidos para o Claude no build; os demais ganham "name:" se faltar
   init                 após clonar este projeto: baixa os submodules e faz o build
-  build                regenera dist/skills e dist/agents (symlinks)
+  build                regenera dist/ (symlinks; para o Claude, agents/commands traduzidos)
   link [--adopt] [--force]
                        ~/.agents/{skills,agents} -> dist/
                        ~/.claude -> claude/   e   ~/.config/opencode -> opencode/ (deste projeto)
@@ -36,12 +39,40 @@ Uso: agentkit <comando>
                                 login/histórico; o git só versiona o que está na lista permitida)
                        --force: move a pasta existente inteira para *.bak-<data>
   unlink               remove os symlinks criados pelo link (o conteúdo continua no projeto)
-  list                 lista skills e agents com a origem de cada um
+  list                 lista skills, agents e commands com a origem de cada um
 EOF
 }
 
 # ---------- build ----------
-declare -A SEEN_SKILL SEEN_AGENT
+declare -A SEEN_SKILL SEEN_AGENT SEEN_COMMAND SEEN_CLAUDE_SKILL
+
+convert() { # roda o conversor (PyYAML local ou, na falta dele, via uv)
+  if [[ -z "${PY_CMD:-}" ]]; then
+    if python3 -c 'import yaml' 2>/dev/null; then PY_CMD="python3 -I"
+    elif command -v uv >/dev/null; then PY_CMD="uv run -q --no-project --with pyyaml python -I"
+    else die "o build precisa de python3 com PyYAML (pip install pyyaml) ou do uv"
+    fi
+  fi
+  $PY_CMD "$CONVERT" "$@"
+}
+
+is_generated() { # arquivo .md com "generated-by: agentkit" no frontmatter
+  [[ -f "$1" ]] && sed -n '2,/^---$/p' "$1" | grep -q '^generated-by: agentkit$'
+}
+
+# skill gerada para o Claude (de agent primary ou command); skills reais ganham nas colisões
+claude_skill() { # nome modo(agent-skill|command-skill) arquivo origem
+  local name="$1" mode="$2" src="$3" from="$4"
+  if [[ -n "${SEEN_CLAUDE_SKILL[$name]:-}" ]]; then
+    warn "skill do Claude '$name' (de $from) ignorada: já existe uma skill com esse nome (${SEEN_CLAUDE_SKILL[$name]})"
+    return 0
+  fi
+  if [[ "$CLAUDE_BUILTINS" == *" $name "* ]]; then
+    warn "'$name' (de $from) tem o nome de um comando nativo do Claude Code (/$name): renomeie o arquivo"
+  fi
+  SEEN_CLAUDE_SKILL[$name]="$from"
+  convert "$mode" "$src" "$DIST/claude/skills/$name"
+}
 
 ignored() { # $1 = "fonte/caminho/relativo"
   # nunca expor skills/agents que sejam fixtures de teste ou dependências
@@ -73,9 +104,39 @@ link_unique() { # tipo(skills|agents) nome alvo fonte
   ln -s "$target" "$DIST/$kind/$final"
   if [[ "$kind" == agents ]]; then
     local tg; tg="$(agent_targets "$target")"
-    if [[ "$tg" == *claude* ]];   then ln -s "$target" "$DIST/claude/agents/$final"; fi
     if [[ "$tg" == *opencode* ]]; then ln -s "$target" "$DIST/opencode/agents/$final"; fi
+    if [[ "$tg" == *claude* ]]; then
+      # o Claude não entende o frontmatter do OpenCode: gera uma cópia traduzida
+      convert agent "$target" "$DIST/claude/agents/$final"
+      # agent primary também vira skill /nome (o subagente do Claude não substitui a sessão principal)
+      if [[ "$(convert mode "$target")" != subagent ]]; then
+        PENDING_AGENT_SKILLS+=("$target|$src|$final")
+      fi
+    fi
   fi
+}
+
+# commands (formato OpenCode): symlink para o OpenCode, skill gerada para o Claude
+scan_commands() { # nome dir
+  local src="$1" dir="$2" f rel name
+  while IFS= read -r f; do
+    rel="$src/${f#"$dir"/}"
+    ignored "$rel" && continue
+    [[ "$(basename "$f")" =~ ^(README|CHANGELOG|LICENSE)\.md$ ]] && continue
+    name="$(basename "$f" .md)"
+    if [[ -n "${SEEN_COMMAND[$name]:-}" ]]; then
+      warn "command '$name' de '$src' ignorado: já vem de '${SEEN_COMMAND[$name]}'"
+      continue
+    fi
+    SEEN_COMMAND[$name]="$src"
+    ln -s "$f" "$DIST/opencode/commands/$name.md"
+    PENDING_COMMAND_SKILLS+=("$f|$src")
+  done < <(
+    if [[ "$src" == own ]]; then
+      find "$dir" -maxdepth 1 -type f -name '*.md' | sort
+    else
+      find "$dir" \( -name .git -o -name node_modules -o -name .opencode -o -name .claude \) -prune -o -type f \( -path '*/commands/*.md' -o -path '*/command/*.md' \) -print | sort
+    fi)
 }
 
 # destinos de um agent: linha "targets: opencode" / "targets: claude" no frontmatter (padrão: ambos)
@@ -106,38 +167,70 @@ scan_source() { # nome dir
 }
 
 rellink() { # caminho alvo-relativo
-  if [[ -L "$1" ]]; then return 0; fi
+  if [[ -L "$1" ]]; then
+    [[ "$(readlink "$1")" == "$2" ]] && return 0
+    rm "$1"   # symlink antigo (layout anterior): aponta de novo
+  fi
   if [[ -e "$1" ]]; then warn "$1 existe e não é symlink"; return 0; fi
   ln -s "$2" "$1"
 }
 
 ensure_cfg_links() {
   mkdir -p "$CFG_CLAUDE" "$CFG_OC"
-  rellink "$CFG_CLAUDE/skills" "../dist/skills"
-  rellink "$CFG_CLAUDE/agents" "../dist/claude/agents"
-  rellink "$CFG_OC/skills"     "../dist/skills"
-  rellink "$CFG_OC/agents"     "../dist/opencode/agents"
+  rellink "$CFG_CLAUDE/skills"  "../dist/claude/skills"
+  rellink "$CFG_CLAUDE/agents"  "../dist/claude/agents"
+  rellink "$CFG_OC/skills"      "../dist/skills"
+  rellink "$CFG_OC/agents"      "../dist/opencode/agents"
+  rellink "$CFG_OC/commands"    "../dist/opencode/commands"
 }
 
 cmd_build() {
-  # remove só symlinks: arquivos reais gravados por outras ferramentas em dist/ são preservados (com aviso)
-  mkdir -p "$DIST"; find "$DIST" -type l -delete
-  mkdir -p "$DIST/skills" "$DIST/agents" "$DIST/claude/agents" "$DIST/opencode/agents"
+  # remove só symlinks e o que o próprio build gerou: arquivos reais gravados por outras
+  # ferramentas em dist/ são preservados (com aviso)
+  local dirs=("$DIST/skills" "$DIST/agents" "$DIST/claude/agents" "$DIST/claude/skills" "$DIST/opencode/agents" "$DIST/opencode/commands")
+  mkdir -p "$DIST" "${dirs[@]}"; find "$DIST" -type l -delete
   local real
+  for real in "$DIST/claude/agents"/*.md; do is_generated "$real" && rm "$real"; done
+  for real in "$DIST/claude/skills"/*/; do
+    is_generated "${real}SKILL.md" && [[ "$(ls -A "$real")" == SKILL.md ]] && rm -r "$real"
+  done
   while IFS= read -r real; do
-    warn "arquivo real em dist/ (uma ferramenta gravou aqui?): ${real#"$ROOT"/} — mova para skills/ ou agents/"
-  done < <(find "$DIST/skills" "$DIST/agents" "$DIST/claude/agents" "$DIST/opencode/agents" -mindepth 1 -maxdepth 1 ! -type l)
+    warn "arquivo real em dist/ (uma ferramenta gravou aqui?): ${real#"$ROOT"/} — mova para skills/, agents/ ou commands/"
+  done < <(find "${dirs[@]}" -mindepth 1 -maxdepth 1 ! -type l ! -path "$DIST/claude/skills/synced")
+  # (claude/skills/synced é o cache das skills sincronizadas da organização, gravado pelo próprio Claude Code)
   ensure_cfg_links
-  SEEN_SKILL=(); SEEN_AGENT=()
+  SEEN_SKILL=(); SEEN_AGENT=(); SEEN_COMMAND=(); SEEN_CLAUDE_SKILL=()
+  PENDING_AGENT_SKILLS=(); PENDING_COMMAND_SKILLS=()
   # próprios primeiro (têm prioridade nas colisões)
   scan_source own "$ROOT/skills"
   scan_source own "$ROOT/agents"
+  [[ -d "$ROOT/commands" ]] && scan_commands own "$ROOT/commands"
   local d
   for d in "$VENDOR"/*/; do
     [[ -d "$d" ]] || continue
     scan_source "$(basename "$d")" "${d%/}"
+    scan_commands "$(basename "$d")" "${d%/}"
   done
-  info "build ok: $(find "$DIST/skills" -mindepth 1 | wc -l) skills, $(find "$DIST/agents" -mindepth 1 | wc -l) agents (claude: $(find "$DIST/claude/agents" -type l | wc -l), opencode: $(find "$DIST/opencode/agents" -type l | wc -l))"
+  # skills do Claude: as reais primeiro, depois as geradas de agents primary e de commands
+  local l p
+  for l in "$DIST/skills"/*; do
+    [[ -L "$l" ]] || continue
+    ln -s "$(readlink "$l")" "$DIST/claude/skills/$(basename "$l")"
+    SEEN_CLAUDE_SKILL[$(basename "$l")]="skill"
+  done
+  local f s n
+  for p in ${PENDING_AGENT_SKILLS[@]+"${PENDING_AGENT_SKILLS[@]}"}; do
+    IFS='|' read -r f s n <<<"$p"
+    # mesmo nome do subagente gerado (o "name:" do frontmatter, ou o do arquivo)
+    n="$(sed -n '2,/^---$/s/^name: //p' "$DIST/claude/agents/$n" | head -n1)"
+    claude_skill "$n" agent-skill "$f" "agent $s"
+  done
+  for p in ${PENDING_COMMAND_SKILLS[@]+"${PENDING_COMMAND_SKILLS[@]}"}; do
+    claude_skill "$(basename "${p%%|*}" .md)" command-skill "${p%%|*}" "command ${p##*|}"
+  done
+  info "build ok: $(find "$DIST/skills" -mindepth 1 -maxdepth 1 | wc -l) skills, $(find "$DIST/agents" -mindepth 1 | wc -l) agents, $(find "$DIST/opencode/commands" -mindepth 1 | wc -l) commands"
+  info "  claude:   $(find "$DIST/claude/agents" -mindepth 1 | wc -l) agents, $(find "$DIST/claude/skills" -mindepth 1 -maxdepth 1 ! -name synced | wc -l) skills ($(find "$DIST/claude/skills" -mindepth 1 -maxdepth 1 ! -type l ! -name synced | wc -l) geradas)"
+  info "  opencode: $(find "$DIST/opencode/agents" -mindepth 1 | wc -l) agents, $(find "$DIST/skills" -mindepth 1 -maxdepth 1 | wc -l) skills, $(find "$DIST/opencode/commands" -mindepth 1 | wc -l) commands"
 }
 
 # ---------- fontes externas ----------
@@ -210,7 +303,7 @@ import_dir() { # pasta alvo(auto|claude|opencode|both)
       grep -Eq '^tools:[[:space:]]*$' <<<"$fm" && reasons+=" tools-em-mapa"
       grep -Eq '^permission:' <<<"$fm"     && reasons+=" permission"
       if [[ -n "$reasons" ]]; then
-        tg=opencode
+        tg=both   # formato OpenCode: o build traduz para o Claude
       elif grep -Eq '^tools:[[:space:]]*[A-Za-z]' <<<"$fm"; then
         tg=claude; reasons=" tools-em-lista"
       else
@@ -228,6 +321,22 @@ import_dir() { # pasta alvo(auto|claude|opencode|both)
   done
 }
 
+import_commands() { # pasta de commands do OpenCode
+  local dir f name real
+  dir="$(cd "$1" && pwd -P)"
+  [[ "$dir" == "$ROOT"/* ]] && return
+  info "importando commands de $dir"
+  mkdir -p "$ROOT/commands"
+  for f in "$dir"/*.md; do
+    [[ -f "$f" ]] || continue
+    real="$(cd "$(dirname "$f")" && pwd -P)/$(basename "$f")"
+    [[ "$real" == "$ROOT"/* ]] && continue
+    name="$(basename "$f")"
+    if [[ -e "$ROOT/commands/$name" ]]; then warn "command '$name' já existe, ignorado"; continue; fi
+    cp -L "$f" "$ROOT/commands/$name"; echo "  command  $name"
+  done
+}
+
 cmd_import() {
   local dir="${1:-}" target="${2:-auto}"
   case "$target" in auto|claude|opencode|both) ;; *) die "alvo inválido: $target" ;; esac
@@ -240,6 +349,9 @@ cmd_import() {
              "$HOME/.opencode/agent" "$HOME/.opencode/agents" "$HOME/.opencode/skill" "$HOME/.opencode/skills" \
              "$HOME/.claude/agents" "$HOME/.claude/skills" "$HOME/.agents/skills" "$HOME/.agents/agents"; do
       [[ -d "$c" ]] && import_dir "$c" "$target"
+    done
+    for c in "$OC/command" "$OC/commands" "$HOME/.opencode/command" "$HOME/.opencode/commands"; do
+      [[ -d "$c" ]] && import_commands "$c"
     done
   fi
   cmd_build
@@ -318,12 +430,17 @@ cmd_unlink() {
 
 cmd_list() {
   [[ -d "$DIST" ]] || cmd_build
-  local kind l
-  for kind in skills agents; do
+  local kind l t
+  for kind in skills agents opencode/commands claude/skills; do
     echo "== $kind =="
     for l in "$DIST/$kind"/*; do
       [[ -e "$l" ]] || continue
-      local t; t="$(readlink "$l")"; t="${t#"$ROOT"/}"
+      if [[ -L "$l" ]]; then
+        [[ "$kind" == claude/skills ]] && continue   # as reais já aparecem em "skills"
+        t="$(readlink "$l")"; t="${t#"$ROOT"/}"
+      elif [[ "$(basename "$l")" == synced ]]; then continue
+      else t="(gerada)"
+      fi
       printf '  %-40s %s\n' "$(basename "$l")" "$t"
     done
   done
