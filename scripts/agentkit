@@ -180,11 +180,36 @@ rellink() { # caminho alvo-relativo
   ln -s "$2" "$1"
 }
 
+# Versão principal do OpenCode instalado (OC_MAJOR = 1, 2, ...).
+# Detectada uma vez por execução; "-" = sem opencode ou versão ilegível.
+OC_MAJOR=""
+detect_opencode() {
+  [[ -n "$OC_MAJOR" ]] && return 0
+  local bin v=""
+  bin="$(command -v opencode 2>/dev/null || true)"
+  [[ -z "$bin" && -x "$HOME/.opencode/bin/opencode" ]] && bin="$HOME/.opencode/bin/opencode"
+  [[ -n "$bin" ]] && v="$("$bin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+  if [[ -n "$v" ]]; then OC_MAJOR="${v%%.*}"; info "opencode $v detectado"
+  else OC_MAJOR="-"; info "opencode não encontrado (ou versão ilegível): tratado como 1.x"
+  fi
+}
+
+# OpenCode 2+ já lê ~/.agents/skills e ~/.claude/skills: o link opencode/skills só existe para o 1.x.
+oc_skills_link() {
+  detect_opencode
+  if [[ "$OC_MAJOR" != - && "$OC_MAJOR" -ge 2 ]]; then
+    if [[ -L "$CFG_OC/skills" ]]; then rm "$CFG_OC/skills"; info "opencode/skills removido (o OpenCode $OC_MAJOR lê ~/.agents/skills)"; fi
+    [[ -e "$CFG_OC/skills" ]] && warn "$CFG_OC/skills existe e não é symlink: o OpenCode também vai ler essas skills"
+    return 0
+  fi
+  rellink "$CFG_OC/skills" "../dist/skills"
+}
+
 ensure_cfg_links() {
   mkdir -p "$CFG_CLAUDE" "$CFG_OC"
   rellink "$CFG_CLAUDE/skills"  "../dist/claude/skills"
   rellink "$CFG_CLAUDE/agents"  "../dist/claude/agents"
-  rellink "$CFG_OC/skills"      "../dist/skills"
+  oc_skills_link
   rellink "$CFG_OC/agents"      "../dist/opencode/agents"
   rellink "$CFG_OC/commands"    "../dist/opencode/commands"
 }
@@ -392,7 +417,8 @@ adopt_dir() { # destino(pasta real) projeto
   shopt -s dotglob nullglob
   for e in "$dest"/*; do
     name="$(basename "$e")"
-    if [[ -e "$proj/$name" || -L "$proj/$name" ]]; then
+    # skills antigas nunca entram no projeto, mesmo sem o link opencode/skills (OpenCode 2+)
+    if [[ -e "$proj/$name" || -L "$proj/$name" || "$name" == skills ]]; then
       mkdir -p "$bak"; mv "$e" "$bak/"; info "conflito com '$name' do projeto: original guardado em $bak/"
     else
       mv "$e" "$proj/"

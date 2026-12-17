@@ -19,6 +19,6 @@
 !themes/
 !themes/**
 # symlinks para dist/ (gerados pelo build)
-!skills
+# skills fica de fora: o link só existe no OpenCode 1.x (o 2+ lê ~/.agents/skills); quem cria é o build/link
 !agents
 !commands

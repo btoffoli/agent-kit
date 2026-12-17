@@ -25,9 +25,20 @@ Depois do `link`:
 ~/.config/opencode             -> agent-kit/opencode     (ou $OPENCODE_HOME)
   e dentro delas:
     claude/skills   -> ../dist/claude/skills     claude/agents   -> ../dist/claude/agents
-    opencode/skills -> ../dist/skills            opencode/agents -> ../dist/opencode/agents
+    opencode/skills -> ../dist/skills (só 1.x)   opencode/agents -> ../dist/opencode/agents
                                                  opencode/commands -> ../dist/opencode/commands
 ```
+
+### Versão do OpenCode
+
+O `build` e o `link` leem `opencode --version` e mostram a versão detectada:
+
+| OpenCode | `opencode/skills` | Agents e commands |
+|---|---|---|
+| 1.x, não instalado ou versão ilegível | symlink para `../dist/skills` | iguais |
+| 2.x ou mais nova | não existe (é removido se houver) | iguais |
+
+O OpenCode 2 já lê `~/.agents/skills` e `~/.claude/skills`, então o link é desnecessário. Por isso `opencode/skills` não é versionado: quem cria ou remove é o script. **Depois de trocar a versão do OpenCode, rode `agentkit link`**; até lá, quem voltou do 2 para o 1 fica sem as skills no OpenCode.
 
 `claude/` e `opencode/` têm um `.gitignore` de **lista permitida**: só configuração (CLAUDE.md, commands, hooks, opencode.json, plugins...) entra no git. O `settings.json` do Claude fica de fora, porque costuma ter configuração específica da máquina ou da empresa. Login, histórico, projetos, cache e `node_modules` ficam na pasta, mas ignorados.
 
