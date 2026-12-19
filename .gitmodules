@@ -9,4 +9,4 @@
 	url = https://github.com/Fission-AI/OpenSpec.git
 [submodule "vendor/agent-skills"]
 	path = vendor/agent-skills
-	url = git@github.com:addyosmani/agent-skills.git
+	url = https://github.com/addyosmani/agent-skills.git
